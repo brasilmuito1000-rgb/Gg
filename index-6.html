@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Duelo de Cores</title>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<style>
+*{box-sizing:border-box;margin:0}
+html,body{height:100%;background:#000;color:#fff;font:16px system-ui,sans-serif;overflow:hidden}
+video,canvas{position:fixed;inset:0;width:100%;height:100%;object-fit:cover}
+.tela{position:fixed;inset:0;z-index:3;background:#10202b;padding:24px;display:flex;flex-direction:column;gap:12px;justify-content:center;overflow:auto}
+input,select,button{font:inherit;padding:14px;border-radius:8px;border:1px solid #567;width:100%}
+button{background:#ffd23f;color:#111;font-weight:700;border:0}
+#hud{position:fixed;top:0;left:0;right:0;z-index:2;padding:calc(env(safe-area-inset-top) + 10px) 14px 10px;background:#0008}
+#barra{height:10px;background:#444;margin:6px 0}#vida{height:100%;width:100%;background:#4ade80}
+#tiro{position:fixed;z-index:2;bottom:calc(env(safe-area-inset-bottom) + 24px);left:50%;transform:translateX(-50%);width:110px;height:110px;border-radius:50%;background:#e5383b;color:#fff}
+#flash{position:fixed;inset:0;z-index:2;pointer-events:none;box-shadow:inset 0 0 80px 30px red;opacity:0}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<video id="v" playsinline muted></video><canvas id="c"></canvas><div id="flash"></div>
+<div id="hud" hidden><div id="info"></div><div id="barra"><div id="vida"></div></div><div id="status"></div></div>
+<button id="tiro" hidden>ATIRAR</button>
+<div class="tela" id="inicio">
+<h1>Duelo de Cores</h1>
+<input id="nome" placeholder="Seu nome" maxlength="12">
+<input id="sala" placeholder="Código da sala (igual nos dois)" maxlength="16">
+<label>Cor da minha camisa<select id="minha"><option>vermelho</option><option>azul</option><option>verde</option><option>amarelo</option></select></label>
+<label>Cor da camisa do inimigo<select id="inimiga"><option>azul</option><option>vermelho</option><option>verde</option><option>amarelo</option></select></label>
+<button id="entrar">Ligar câmera e entrar</button>
+<p id="erro" role="alert"></p>
+</div>
+<div class="tela" id="fim" hidden><h1 id="resultado"></h1><button id="denovo">Jogar de novo</button></div>
+<script>
+const $=id=>document.getElementById(id),v=$('v'),c=$('c'),x=c.getContext('2d');
+const am=document.createElement('canvas'),ax=am.getContext('2d',{willReadFrequently:true});am.width=am.height=24;
+const eu=Math.random().toString(36).slice(2);
+let modelo,cliente,topico,dado=0,levado=0,alvo=null,ultimo=0,acabou=false,nomeIni='Inimigo',online=false;
+
+function cor(r,g,b){
+  const M=Math.max(r,g,b),d=M-Math.min(r,g,b);
+  if(M<60||d/M<.45)return null;
+  let h=M==r?(g-b)/d:M==g?2+(b-r)/d:4+(r-g)/d;h=(h*60+360)%360;
+  if(h<14||h>340)return'vermelho';
+  if(h>40&&h<68)return'amarelo';
+  if(h>80&&h<170)return'verde';
+  if(h>190&&h<255)return'azul';
+  return null;
+}
+function temCor([bx,by,bw,bh],qual){
+  ax.drawImage(v,bx+bw*.3,by+bh*.25,bw*.4,bh*.3,0,0,24,24);
+  const p=ax.getImageData(0,0,24,24).data;let n=0;
+  for(let i=0;i<p.length;i+=4)if(cor(p[i],p[i+1],p[i+2])==qual)n++;
+  return n/576>.3;
+}
+async function detectar(){
+  if(!acabou&&v.videoWidth){
+    try{
+      const lista=await modelo.detect(v,6,.5);
+      c.width=v.videoWidth;c.height=v.videoHeight;
+      const cx=c.width/2,cy=c.height/2;alvo=null;
+      for(const o of lista.filter(o=>o.class=='person')){
+        const[a,b,w,h]=o.bbox,ini=temCor(o.bbox,$('inimiga').value);
+        const mira=ini&&cx>a-w*.15&&cx<a+w*1.15&&cy>b&&cy<b+h;
+        if(mira)alvo={x:a+w/2,y:b+h*.4,t:Date.now()};
+        x.lineWidth=4;x.strokeStyle=ini?'#ff3b3b':'#aaa';x.strokeRect(a,b,w,h);
+        x.fillStyle=x.strokeStyle;x.font='bold 24px system-ui';x.fillText(ini?nomeIni:'pessoa',a+6,b+28);
+      }
+      const m=alvo||{x:cx,y:cy};
+      x.strokeStyle=alvo?'#ffd23f':'#fff';x.lineWidth=3;x.beginPath();x.arc(m.x,m.y,28,0,7);
+      x.moveTo(m.x-44,m.y);x.lineTo(m.x+44,m.y);x.moveTo(m.x,m.y-44);x.lineTo(m.x,m.y+44);x.stroke();
+    }catch(e){$('status').textContent='Falha na detecção: '+e.message}
+  }
+  setTimeout(detectar,80);
+}
+function placar(){
+  $('info').textContent=`Vida ${300-levado} | Seu dano ${dado}/300 | ${nomeIni}: ${levado}/300`;
+  $('vida').style.width=(300-levado)/3+'%';
+  if(!acabou&&(dado>=300||levado>=300)){
+    acabou=true;$('resultado').textContent=dado>=300?'Você venceu!':'Você foi eliminado';$('fim').hidden=false;
+  }
+}
+function enviar(extra){cliente?.publish(topico,JSON.stringify({de:eu,nome:$('nome').value||'Jogador',dado,...extra}))}
+function receber(_,m){
+  let d;try{d=JSON.parse(m)}catch{return}
+  if(d.de==eu)return;
+  nomeIni=String(d.nome).slice(0,12);online=true;$('status').textContent=nomeIni+' está na sala';
+  if(d.reset){zerar();return}
+  const n=Math.min(300,Number(d.dado)||0);
+  if(n>levado&&!acabou){levado=n;navigator.vibrate?.(300);$('flash').style.opacity=1;setTimeout(()=>$('flash').style.opacity=0,350)}
+  placar();
+}
+function zerar(){dado=levado=0;acabou=false;$('fim').hidden=true;placar()}
+$('denovo').onclick=()=>{zerar();enviar({reset:true})};
+$('tiro').onclick=()=>{
+  if(acabou||Date.now()-ultimo<1000)return;
+  ultimo=Date.now();navigator.vibrate?.(40);
+  if(!online){$('status').textContent='Aguarde o outro jogador entrar';return}
+  if(!alvo||Date.now()-alvo.t>600){$('status').textContent='Errou';return}
+  x.strokeStyle='#ffd23f';x.lineWidth=8;x.beginPath();x.moveTo(c.width/2,c.height);x.lineTo(alvo.x,alvo.y);x.stroke();
+  x.fillStyle='#ffd23f';x.font='bold 56px system-ui';x.fillText('-50',alvo.x,alvo.y);
+  dado+=50;$('status').textContent='Acertou!';enviar();placar();
+};
+$('entrar').onclick=async()=>{
+  const sala=$('sala').value.trim().toLowerCase().replace(/[^a-z0-9]/g,'');
+  if(!sala)return $('erro').textContent='Digite um código de sala.';
+  if($('minha').value==$('inimiga').value)return $('erro').textContent='Escolham cores diferentes.';
+  if(!navigator.mediaDevices?.getUserMedia)return $('erro').textContent='Aqui a câmera não funciona. Publique o arquivo e abra o link https direto no Chrome.';
+  $('entrar').disabled=true;$('erro').textContent='Carregando câmera e detector...';
+  try{
+    v.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'},audio:false});
+    await v.play();
+    modelo=modelo||await cocoSsd.load({base:'lite_mobilenet_v2'});
+  }catch(e){
+    $('entrar').disabled=false;
+    return $('erro').textContent=e.name=='NotAllowedError'?'Câmera bloqueada. Toque no cadeado ao lado do endereço, libere a Câmera e tente de novo.':'Não foi possível iniciar: '+e.message;
+  }
+  topico='duelocores/'+sala;
+  cliente=mqtt.connect('wss://broker.emqx.io:8084/mqtt');
+  cliente.on('connect',()=>{cliente.subscribe(topico);$('status').textContent='Conectado. Aguardando o outro jogador.'});
+  cliente.on('message',receber);
+  cliente.on('error',()=>$('status').textContent='Sem conexão com a sala');
+  setInterval(enviar,2000);
+  $('inicio').hidden=true;$('hud').hidden=$('tiro').hidden=false;
+  navigator.wakeLock?.request('screen').catch(()=>{});
+  placar();detectar();
+};
+</script>
+</body>
+</html>
